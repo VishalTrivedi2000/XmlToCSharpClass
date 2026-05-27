@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Root xmlns="http://example.com/default" xmlns:s="http://example.com/schema">
+  <s:Person s:Id="1">
+    <s:Name>John Doe</s:Name>
+    <s:Age>30</s:Age>
+  </s:Person>
+  <s:Person s:Id="2">
+    <s:Name>Jane Smith</s:Name>
+    <s:Age>28</s:Age>
+  </s:Person>
+  <LegacyId>1001</LegacyId>
+</Root>

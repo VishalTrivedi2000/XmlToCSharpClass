@@ -10,6 +10,7 @@ public sealed class XmlClassGenerator
     private readonly Dictionary<string, string> _elementClassMap = new(StringComparer.Ordinal);
     private string _rootClassName = string.Empty;
     private string _rootXmlName = string.Empty;
+    private string _rootXmlNamespace = string.Empty;
 
     public string GenerateFromFile(string filePath)
     {
@@ -23,6 +24,7 @@ public sealed class XmlClassGenerator
         _elementClassMap.Clear();
         _rootClassName = string.Empty;
         _rootXmlName = string.Empty;
+        _rootXmlNamespace = string.Empty;
 
         var document = XDocument.Parse(xmlContent);
         if (document.Root is null)
@@ -31,6 +33,7 @@ public sealed class XmlClassGenerator
         }
 
         _rootXmlName = document.Root.Name.LocalName;
+        _rootXmlNamespace = document.Root.Name.NamespaceName;
         AnalyzeElement(document.Root, parentClassName: null, isRoot: true);
         return BuildSourceCode();
     }
@@ -45,20 +48,38 @@ public sealed class XmlClassGenerator
 
         var classDefinition = GetOrCreateClass(className);
 
+        var childGroups = element.Elements()
+            .GroupBy(GetElementKey, StringComparer.Ordinal)
+            .ToList();
+
+        var ambiguousElementNames = childGroups
+            .Select(g => g.First().Name.LocalName)
+            .GroupBy(name => name, StringComparer.Ordinal)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var ambiguousAttributeNames = element.Attributes()
+            .Where(a => !IsNamespaceDeclaration(a))
+            .GroupBy(a => a.Name.LocalName, StringComparer.Ordinal)
+            .Where(g => g.Select(a => a.Name.NamespaceName).Distinct(StringComparer.Ordinal).Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+
         foreach (var attribute in element.Attributes().Where(a => !IsNamespaceDeclaration(a)))
         {
             AddProperty(classDefinition, new PropertyDefinition
             {
-                Name = ToPropertyName(attribute.Name.LocalName),
+                Name = ToPropertyName(
+                    attribute.Name.LocalName,
+                    xmlNamespace: attribute.Name.NamespaceName,
+                    includeNamespaceSuffix: ambiguousAttributeNames.Contains(attribute.Name.LocalName)),
                 XmlName = attribute.Name.LocalName,
+                XmlNamespace = attribute.Name.NamespaceName,
                 Type = InferType(attribute.Value),
                 IsAttribute = true
             });
         }
-
-        var childGroups = element.Elements()
-            .GroupBy(e => e.Name.LocalName, StringComparer.Ordinal)
-            .ToList();
 
         var hasChildElements = childGroups.Count > 0;
         var hasDirectText = element.Nodes()
@@ -77,6 +98,7 @@ public sealed class XmlClassGenerator
             {
                 Name = "Value",
                 XmlName = string.Empty,
+                XmlNamespace = string.Empty,
                 Type = InferType(element.Value.Trim()),
                 IsTextContent = true
             });
@@ -90,8 +112,13 @@ public sealed class XmlClassGenerator
 
             AddProperty(classDefinition, new PropertyDefinition
             {
-                Name = ToPropertyName(group.Key, isCollection),
-                XmlName = group.Key,
+                Name = ToPropertyName(
+                    sampleChild.Name.LocalName,
+                    isCollection,
+                    sampleChild.Name.NamespaceName,
+                    ambiguousElementNames.Contains(sampleChild.Name.LocalName)),
+                XmlName = sampleChild.Name.LocalName,
+                XmlNamespace = sampleChild.Name.NamespaceName,
                 Type = propertyType,
                 IsCollection = isCollection
             });
@@ -113,22 +140,41 @@ public sealed class XmlClassGenerator
 
     private string GetClassNameForElement(XElement element, string? parentClassName, bool isRoot)
     {
-        var elementName = element.Name.LocalName;
         var mapKey = isRoot
-            ? $"|{elementName}|root"
-            : $"{parentClassName}|{elementName}";
+            ? $"|{GetElementKey(element)}|root"
+            : $"{parentClassName}|{GetElementKey(element)}";
 
         if (_elementClassMap.TryGetValue(mapKey, out var existingName))
         {
             return existingName;
         }
 
+        var localClassName = ToPascalCase(element.Name.LocalName);
+        var namespaceSuffix = GetNamespaceSuffix(element.Name.NamespaceName);
         var className = isRoot
-            ? ToPascalCase(elementName)
-            : $"{parentClassName}_{ToPascalCase(elementName)}";
+            ? localClassName
+            : string.IsNullOrEmpty(namespaceSuffix)
+                ? $"{parentClassName}_{localClassName}"
+                : $"{parentClassName}_{localClassName}_{namespaceSuffix}";
 
         _elementClassMap[mapKey] = className;
         return className;
+    }
+
+    private static string GetElementKey(XElement element) =>
+        $"{element.Name.NamespaceName}|{element.Name.LocalName}";
+
+    private static string GetNamespaceSuffix(string namespaceUri)
+    {
+        if (string.IsNullOrEmpty(namespaceUri))
+        {
+            return string.Empty;
+        }
+
+        var trimmedUri = namespaceUri.TrimEnd('/');
+        var lastSlash = trimmedUri.LastIndexOf('/');
+        var segment = lastSlash >= 0 ? trimmedUri[(lastSlash + 1)..] : trimmedUri;
+        return ToPascalCase(segment);
     }
 
     private static bool IsSimpleLeaf(XElement element) =>
@@ -149,8 +195,11 @@ public sealed class XmlClassGenerator
 
     private static void AddProperty(ClassDefinition classDefinition, PropertyDefinition property)
     {
-        var existing = classDefinition.Properties
-            .FirstOrDefault(p => p.XmlName == property.XmlName && p.IsAttribute == property.IsAttribute);
+        var existing = classDefinition.Properties.FirstOrDefault(p =>
+            p.XmlName == property.XmlName &&
+            p.XmlNamespace == property.XmlNamespace &&
+            p.IsAttribute == property.IsAttribute &&
+            p.IsTextContent == property.IsTextContent);
 
         if (existing is null)
         {
@@ -237,15 +286,34 @@ public sealed class XmlClassGenerator
             return "Element";
         }
 
+        if (parts.Length == 1 && char.IsUpper(parts[0][0]) && parts[0].Any(char.IsUpper))
+        {
+            return EscapeKeyword(parts[0]);
+        }
+
         var pascal = string.Concat(parts.Select(part =>
             char.ToUpperInvariant(part[0]) + part[1..].ToLowerInvariant()));
 
         return EscapeKeyword(pascal);
     }
 
-    private static string ToPropertyName(string name, bool isCollection = false)
+    private static string ToPropertyName(
+        string name,
+        bool isCollection = false,
+        string xmlNamespace = "",
+        bool includeNamespaceSuffix = false)
     {
         var propertyName = ToPascalCase(name);
+
+        if (includeNamespaceSuffix)
+        {
+            var namespaceSuffix = GetNamespaceSuffix(xmlNamespace);
+            if (!string.IsNullOrEmpty(namespaceSuffix))
+            {
+                propertyName = $"{propertyName}{namespaceSuffix}";
+            }
+        }
+
         return isCollection && !propertyName.EndsWith("s", StringComparison.Ordinal)
             ? $"{propertyName}s"
             : propertyName;
@@ -265,6 +333,20 @@ public sealed class XmlClassGenerator
             "void" or "volatile" or "while" => $"@{identifier}",
             _ => identifier
         };
+
+    private static string EscapeCSharpString(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal);
+
+    private static string FormatXmlSerializerAttribute(string attributeName, string xmlName, string xmlNamespace)
+    {
+        if (string.IsNullOrEmpty(xmlNamespace))
+        {
+            return $"[{attributeName}(\"{EscapeCSharpString(xmlName)}\")]";
+        }
+
+        return $"[{attributeName}(\"{EscapeCSharpString(xmlName)}\", Namespace = \"{EscapeCSharpString(xmlNamespace)}\")]";
+    }
 
     private string BuildSourceCode()
     {
@@ -292,7 +374,7 @@ public sealed class XmlClassGenerator
 
         if (isRoot)
         {
-            source.AppendLine($"    [XmlRoot(\"{_rootXmlName}\")]");
+            source.AppendLine($"    {FormatXmlSerializerAttribute("XmlRoot", _rootXmlName, _rootXmlNamespace)}");
         }
 
         source.AppendLine($"    public class {classDefinition.Name}");
@@ -316,7 +398,7 @@ public sealed class XmlClassGenerator
     {
         if (property.IsAttribute)
         {
-            source.AppendLine($"        [XmlAttribute(\"{property.XmlName}\")]");
+            source.AppendLine($"        {FormatXmlSerializerAttribute("XmlAttribute", property.XmlName, property.XmlNamespace)}");
         }
         else if (property.IsTextContent)
         {
@@ -324,7 +406,7 @@ public sealed class XmlClassGenerator
         }
         else
         {
-            source.AppendLine($"        [XmlElement(\"{property.XmlName}\")]");
+            source.AppendLine($"        {FormatXmlSerializerAttribute("XmlElement", property.XmlName, property.XmlNamespace)}");
         }
 
         var defaultValue = property.Type switch
@@ -350,6 +432,7 @@ public sealed class XmlClassGenerator
     {
         public required string Name { get; init; }
         public required string XmlName { get; init; }
+        public string XmlNamespace { get; init; } = string.Empty;
         public required string Type { get; set; }
         public bool IsAttribute { get; init; }
         public bool IsCollection { get; set; }
