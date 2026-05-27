@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Catalog id="1001" created="2026-05-27">
+  <Book isbn="978-0141036144">
+    <Title>The Great Gatsby</Title>
+    <Author>F. Scott Fitzgerald</Author>
+    <Price>12.99</Price>
+    <Published>true</Published>
+    <Stock>42</Stock>
+  </Book>
+  <Book isbn="978-0061120084">
+    <Title>To Kill a Mockingbird</Title>
+    <Author>Harper Lee</Author>
+    <Price>10.50</Price>
+    <Published>true</Published>
+    <Stock>18</Stock>
+  </Book>
+</Catalog>

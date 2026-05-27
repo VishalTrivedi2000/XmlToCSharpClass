@@ -1,0 +1,6 @@
+node_modules/
+src-tauri/target/
+# Installer copies (per-version subfolders); keep placeholders tracked
+distribution/*
+!distribution/README.txt
+!distribution/.gitkeep
